@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 
-# Keep releases in push order. A newer push can replace an older pending run.
+# Prevent overlapping releases. GitHub may replace an older pending run with a newer push.
 concurrency:
   group: windows-release-${{ github.ref }}
   cancel-in-progress: false
@@ -46,7 +46,8 @@ jobs:
             throw 'NASM archive checksum did not match'
           }
           Expand-Archive $archive $env:RUNNER_TEMP
-          Join-Path $env:RUNNER_TEMP 'nasm-2.16.03' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          # The nested C++ projects reset PATH. A hosted runner's Windows directory stays searchable.
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'nasm-2.16.03/nasm.exe') (Join-Path $env:WINDIR 'nasm.exe')
           Join-Path $env:ProgramFiles '7-Zip' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
           $pythonDir = Split-Path (Get-Command python.exe).Source
@@ -103,7 +104,8 @@ jobs:
           Copy-Item "$directXDir/build/native/release/bin/x64/D3DX9_43.dll" $package
           Copy-Item "$directXDir/LICENSE.txt" "$package/DirectX-LICENSE.txt"
           $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/Redist'
-          $compiler = Get-ChildItem "$sdk/*/D3D/x64/d3dcompiler_47.dll" -File | Sort-Object FullName | Select-Object -Last 1
+          $compiler = Get-ChildItem "$sdk/*/D3D/x64/d3dcompiler_47.dll", "$sdk/D3D/x64/d3dcompiler_47.dll" -File -ErrorAction SilentlyContinue |
+            Sort-Object FullName | Select-Object -Last 1
           if (-not $compiler) { throw 'The Windows SDK is missing the x64 D3D compiler redistributable' }
           Copy-Item $compiler.FullName $package
 

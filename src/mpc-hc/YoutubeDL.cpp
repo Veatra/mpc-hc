@@ -984,14 +984,20 @@ bool CYoutubeDLInstance::GetHttpStreams(std::list<YDLStreamURL>& streams, YDLPla
         if (pJSON->d.HasMember(_T("uploader")) && !pJSON->d[_T("uploader")].IsNull()) info.uploader = pJSON->d[_T("uploader")].GetString();
         if (pJSON->d.HasMember(_T("uploader_id")) && !pJSON->d[_T("uploader_id")].IsNull()) info.uploader_id = pJSON->d[_T("uploader_id")].GetString();
         if (pJSON->d.HasMember(_T("uploader_url")) && !pJSON->d[_T("uploader_url")].IsNull()) info.uploader_url = pJSON->d[_T("uploader_url")].GetString();
-        if (pJSON->d.HasMember(_T("entries"))) {
+        if (pJSON->d.HasMember(_T("entries")) && pJSON->d[_T("entries")].IsArray()) {
             YDL_LOG(_T("Parsing playlist"));
             const Value& entries = pJSON->d[_T("entries")];
 
             for (rapidjson::SizeType i = 0; i < entries.Size(); i++) {
                 YDL_LOG(_T("Playlist entry %d"), i);
                 const Value& entry = entries[i];
+                if (!entry.IsObject()) {
+                    continue;
+                }
                 YDLStreamURL stream;
+                if (entry.HasMember(_T("webpage_url")) && entry[_T("webpage_url")].IsString()) {
+                    stream.webpage_url = entry[_T("webpage_url")].GetString();
+                }
 
                 if (!entry.HasMember(_T("formats")) || entry[_T("formats")].IsNull()) {
                     if (entry.HasMember(_T("url")) && !entry[_T("url")].IsNull()) {
@@ -1007,10 +1013,6 @@ bool CYoutubeDLInstance::GetHttpStreams(std::list<YDLStreamURL>& streams, YDLPla
                 if (entry.HasMember(_T("title")) && !entry[_T("title")].IsNull()) {
                     stream.title = entry[_T("title")].GetString();
                 }
-                if (entry.HasMember(_T("webpage_url")) && !entry[_T("webpage_url")].IsNull()) {
-                    stream.webpage_url = entry[_T("webpage_url")].GetString();
-                }
-
                 if (filterVideo(entry[_T("formats")], ydl_sd, s.iYDLMaxHeight, s.bYDLAudioOnly)) {
                     stream.video_url = ydl_sd.url;
                     stream.audio_url = _T("");
