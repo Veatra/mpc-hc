@@ -90,7 +90,7 @@ IF /I "%CLEAN%" == "LAVFilters" IF "%NO_LAV%" == "True"  GOTO UnsupportedSwitch
 
 IF NOT EXIST "%MPCHC_VS_PATH%" CALL "%COMMON%" :SubVSPath
 IF NOT EXIST "!MPCHC_VS_PATH!" GOTO MissingVar
-SET "TOOLSET=!MPCHC_VS_PATH!\Common7\Tools\vsdevcmd"
+SET "TOOLSET=!MPCHC_VS_PATH!\Common7\Tools\VsDevCmd.bat"
 SET "BIN_DIR=bin"
 IF NOT EXIST "%TOOLSET%" GOTO MissingVar
 

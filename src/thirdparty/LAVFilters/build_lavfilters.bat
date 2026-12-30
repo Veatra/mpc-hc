@@ -108,7 +108,7 @@ IF NOT EXIST "!MPCHC_VS_PATH!" (
   GOTO MissingVar
 )
 
-SET "TOOLSET=!MPCHC_VS_PATH!\Common7\Tools\vsdevcmd"
+SET "TOOLSET=!MPCHC_VS_PATH!\Common7\Tools\VsDevCmd.bat"
 IF NOT EXIST "%TOOLSET%" (
   ECHO ERROR: Visual Studio tool path invalid
   GOTO MissingVar

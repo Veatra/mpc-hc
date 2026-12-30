@@ -1,0 +1,141 @@
+# windows-release.yml, version 1.0.0
+# Build the Windows x64 portable package and publish successful develop builds.
+name: Windows x64 release
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Keep releases in push order. A newer push can replace an older pending run.
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out build dependencies
+        run: git submodule update --init --recursive --depth 1 --jobs 4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install polib==1.2.0
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to install polib' }
+
+          $archive = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03-win64.zip'
+          Invoke-WebRequest 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6') {
+            throw 'NASM archive checksum did not match'
+          }
+          Expand-Archive $archive $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP 'nasm-2.16.03' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          Join-Path $env:ProgramFiles '7-Zip' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+          $pythonDir = Split-Path (Get-Command python.exe).Source
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio with ATL and MFC was not found' }
+          @(
+            '@ECHO OFF'
+            ('SET "MPCHC_VS_PATH={0}"' -f $vsPath)
+            'SET "MPCHC_LAV_TOOLCHAIN=MSVC"'
+            ('SET "MPCHC_PYTHON={0}"' -f $pythonDir)
+          ) | Set-Content build.user.bat -Encoding ascii
+
+      - name: Compile MPC-HC, LAV Filters and resources
+        shell: cmd
+        run: call build.bat x64 MPCHC Release Silent Nocolors
+
+      - name: Package and verify the portable build
+        id: package
+        shell: pwsh
+        run: |
+          $bin = 'bin/mpc-hc_x64'
+          foreach ($file in @('mpc-hc64.exe', 'mpciconlib.dll', 'LAVFilters64/LAVSplitter.ax', 'LAVFilters64/LAVVideo.ax', 'LAVFilters64/LAVAudio.ax')) {
+            if (-not (Test-Path "$bin/$file" -PathType Leaf)) { throw "Build output is missing $file" }
+          }
+
+          $version = (Get-Item "$bin/mpc-hc64.exe").VersionInfo.FileVersionRaw.ToString()
+          $name = "MPC-HC.$version.x64"
+          $package = New-Item -ItemType Directory "bin/$name"
+          Copy-Item "$bin/mpc-hc64.exe", "$bin/mpciconlib.dll", 'COPYING.txt' $package
+          Copy-Item "$bin/Lang", "$bin/LAVFilters64" $package -Recurse -Exclude '*.pdb', '*.lib', '*.exp'
+          Copy-Item 'src/mpc-hc/res/shaders/dx9' "$package/Shaders" -Recurse
+          Copy-Item 'src/mpc-hc/res/shaders/dx11' "$package/Shaders11" -Recurse
+
+          # Include the DirectX DLLs the upstream portable package ships for older Windows systems.
+          $directX = Join-Path $env:RUNNER_TEMP 'd3dx.zip'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.dxsdk.d3dx/9.29.952.8/microsoft.dxsdk.d3dx.9.29.952.8.nupkg' -OutFile $directX
+          if ((Get-FileHash $directX -Algorithm SHA256).Hash -ne 'ead0906ae8a26c18a7525da7490127a2110f7c58f18293738283e30e97c6ea4b') {
+            throw 'DirectX SDK archive checksum did not match'
+          }
+          $directXDir = Join-Path $env:RUNNER_TEMP 'd3dx'
+          Expand-Archive $directX $directXDir
+          Copy-Item "$directXDir/build/native/release/bin/x64/D3DX9_43.dll" $package
+          Copy-Item "$directXDir/LICENSE.txt" "$package/DirectX-LICENSE.txt"
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/Redist'
+          $compiler = Get-ChildItem "$sdk/*/D3D/x64/d3dcompiler_47.dll" -File | Sort-Object FullName | Select-Object -Last 1
+          if (-not $compiler) { throw 'The Windows SDK is missing the x64 D3D compiler redistributable' }
+          Copy-Item $compiler.FullName $package
+
+          Push-Location bin
+          try {
+            7z a -t7z "$name.7z" $name
+            if ($LASTEXITCODE -ne 0) { throw 'Archive creation failed' }
+            7z t "$name.7z"
+            if ($LASTEXITCODE -ne 0) { throw 'Archive integrity check failed' }
+          } finally {
+            Pop-Location
+          }
+          "version=$version" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mpc-hc-x64
+          path: bin/MPC-HC.*.x64.7z
+          if-no-files-found: error
+
+  release:
+    if: github.repository == 'Veatra/mpc-hc' && github.ref == 'refs/heads/develop'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mpc-hc-x64
+          path: dist
+
+      - name: Publish the portable build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v${VERSION}-veatra.${GITHUB_RUN_NUMBER}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag is already published."
+            exit 0
+          fi
+          gh release create "$tag" "dist/MPC-HC.${VERSION}.x64.7z" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "MPC-HC ${VERSION} x64 (Veatra build ${GITHUB_RUN_NUMBER})" \
+            --notes "Portable Windows x64 build from ${GITHUB_SHA}."

@@ -129,6 +129,8 @@ public:
     CString useragent;
     CString referrer;
     int rarEntryIndex;
+    UINT playlistItemId = 0;
+    bool streamRefreshAttempted = false;
 };
 
 class OpenDVDData : public OpenMediaData
@@ -180,7 +182,8 @@ public:
         DVBINFO_UPDATE,
         STATUS_ERASE,
         PLACE_FULLSCREEN_UNDER_ACTIVE_WINDOW,
-        AUTOFIT_TIMEOUT
+        AUTOFIT_TIMEOUT,
+        YOUTUBE_DROP
     };
     OneTimeTimerPool<TimerOneTimeSubscriber> m_timerOneTime;
 
@@ -368,6 +371,7 @@ private:
     volatile LONG m_ActiveGraphNotifyEvCode = 0;
     volatile bool m_OnClose_called = false;
     volatile bool m_OnClose_queued = false;
+    friend class CCommandLine;
 
     // OnTimer, OnGraphNotify, OpenMedia, CloseMedia, OnClose and the MediaControl*
     // functions hold graph interfaces across a possible nested message pump (a

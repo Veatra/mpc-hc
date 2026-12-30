@@ -21,8 +21,10 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 
 class CMainFrame;
+class CYoutubeDLInstance;
 
 // Command lines that reach the running player: the ones redirected from
 // another instance by WM_COPYDATA and the Explorer drop target, queued and
@@ -47,9 +49,18 @@ public:
     bool ProcessYoutubeDLURL(CString url, bool append, bool replace = false);
     bool DownloadWithYoutubeDL(CString url, CString filename);
 
-    CString m_sydlLastProcessURL;
+    // Queue YouTube-only drops for background extraction. Returns false for other drops.
+    bool QueueYouTubeDrop(const std::list<CString>& urls);
+    void DiscardYouTubeDrops();
 
 private:
+    struct YouTubeDrop;
+    std::shared_ptr<YouTubeDrop> m_activeYouTubeDrop;
+    std::deque<CString> m_pendingYouTubeDrops;
+    void StartNextYouTubeDrop();
+    void CheckYouTubeDrop();
+    bool ApplyYoutubeDLResult(CYoutubeDLInstance& ydl, const CString& url, bool append, bool replace);
+
     ULONGLONG m_dwLastRun;
     int m_nLastAppendSelectionIndex; // playlist index where the current batch of redirected opens started
 

@@ -26,12 +26,12 @@
 #include "YoutubeDL.h"
 #include <PathUtils.h>
 #include <DSUtil.h>
+#include <atomic>
 
 CCommandLine::CCommandLine(CMainFrame& frame)
     : m_frame(frame)
     , m_dwLastRun(0)
     , m_nLastAppendSelectionIndex(0)
-    , m_sydlLastProcessURL()
 {
 }
 
@@ -444,17 +444,102 @@ bool CCommandLine::CanSendToYoutubeDL(const CString url)
     return false;
 }
 
+struct CCommandLine::YouTubeDrop {
+    CString url;
+    CYoutubeDLInstance::RunOptions options;
+    CYoutubeDLInstance ydl;
+    CString error;
+    std::atomic<bool> done { false };
+    bool success = false;
+    bool discarded = false; // UI thread only
+
+    static DWORD WINAPI Extract(void* context)
+    {
+        std::unique_ptr<std::shared_ptr<YouTubeDrop>> holder(static_cast<std::shared_ptr<YouTubeDrop>*>(context));
+        auto& job = **holder;
+        try {
+            job.success = job.ydl.Run(job.url, job.options, job.error);
+        } catch (CException* error) {
+            error->Delete();
+        } catch (const std::bad_alloc&) {
+        }
+        job.done.store(true, std::memory_order_release);
+        return 0;
+    }
+};
+
+bool CCommandLine::QueueYouTubeDrop(const std::list<CString>& urls)
+{
+    if (!AfxGetAppSettings().bUseYDL || urls.empty()
+            || !std::all_of(urls.begin(), urls.end(), CYoutubeDLInstance::IsYouTubeURL)) {
+        return false;
+    }
+    m_pendingYouTubeDrops.insert(m_pendingYouTubeDrops.end(), urls.begin(), urls.end());
+    StartNextYouTubeDrop();
+    return true;
+}
+
+void CCommandLine::DiscardYouTubeDrops()
+{
+    m_pendingYouTubeDrops.clear();
+    if (m_activeYouTubeDrop) {
+        m_activeYouTubeDrop->discarded = true;
+    }
+}
+
+void CCommandLine::StartNextYouTubeDrop()
+{
+    if (m_activeYouTubeDrop || m_pendingYouTubeDrops.empty()) {
+        return;
+    }
+    auto job = std::make_shared<YouTubeDrop>();
+    job->url = m_pendingYouTubeDrops.front();
+    job->options = CYoutubeDLInstance::GetRunOptions();
+    m_pendingYouTubeDrops.pop_front();
+
+    // The worker owns its input and result, with no reference to a player window.
+    auto* context = new std::shared_ptr<YouTubeDrop>(job);
+    if (!QueueUserWorkItem(YouTubeDrop::Extract, context, WT_EXECUTELONGFUNCTION)) {
+        delete context;
+        job->done.store(true, std::memory_order_release);
+    }
+    m_activeYouTubeDrop = std::move(job);
+    m_frame.SendStatusMessage(ResStr(IDS_CONTROLS_YOUTUBEDL), 3000);
+    m_frame.m_timerOneTime.Subscribe(CMainFrame::TimerOneTimeSubscriber::YOUTUBE_DROP,
+                                   [this] { CheckYouTubeDrop(); }, 100);
+}
+
+void CCommandLine::CheckYouTubeDrop()
+{
+    if (m_frame.m_OnClose_called || m_frame.m_OnClose_queued) {
+        DiscardYouTubeDrops();
+        m_activeYouTubeDrop.reset();
+        return;
+    }
+    if (!m_activeYouTubeDrop->done.load(std::memory_order_acquire)) {
+        m_frame.m_timerOneTime.Subscribe(CMainFrame::TimerOneTimeSubscriber::YOUTUBE_DROP,
+                                       [this] { CheckYouTubeDrop(); }, 100);
+        return;
+    }
+    if (m_frame.DeferIfNested(CMainFrame::DeferredActionType::Other, [this] { CheckYouTubeDrop(); })) {
+        return;
+    }
+    auto job = std::move(m_activeYouTubeDrop);
+    if (!job->discarded && AfxGetAppSettings().bUseYDL) {
+        if (!job->success || !ApplyYoutubeDLResult(job->ydl, job->url, true, false)) {
+            CString error = L"Failed to extract stream URL with yt-dlp/youtube-dl";
+            if (!job->error.IsEmpty()) {
+                error = job->error.SpanExcluding(L"\r\n");
+            }
+            m_frame.SendStatusMessage(error, 5000, true);
+        }
+    }
+    StartNextYouTubeDrop();
+}
+
 bool CCommandLine::ProcessYoutubeDLURL(CString url, bool append, bool replace)
 {
-    auto& s = AfxGetAppSettings();
-    std::list<CYoutubeDLInstance::YDLStreamURL> streams;
-    std::list<CString> filenames;
     CYoutubeDLInstance ydl;
-    CYoutubeDLInstance::YDLPlaylistInfo listinfo;
-    CString useragent;
-
-    m_sydlLastProcessURL = url;
-
     m_frame.StatusBar().SetStatusMessage(ResStr(IDS_CONTROLS_YOUTUBEDL));
 
     {
@@ -463,6 +548,16 @@ bool CCommandLine::ProcessYoutubeDLURL(CString url, bool append, bool replace)
             return false;
         }
     }
+    return ApplyYoutubeDLResult(ydl, url, append, replace);
+}
+
+bool CCommandLine::ApplyYoutubeDLResult(CYoutubeDLInstance& ydl, const CString& url, bool append, bool replace)
+{
+    auto& s = AfxGetAppSettings();
+    std::list<CYoutubeDLInstance::YDLStreamURL> streams;
+    std::list<CString> filenames;
+    CYoutubeDLInstance::YDLPlaylistInfo listinfo;
+    CString useragent;
     if (!ydl.GetHttpStreams(streams, listinfo, useragent)) {
         return false;
     }
@@ -472,6 +567,7 @@ bool CCommandLine::ProcessYoutubeDLURL(CString url, bool append, bool replace)
     }
 
     CString f_title;
+    CString historyURL = url;
 
     unsigned int i = 0;
     for (auto itStream = streams.begin(); itStream != streams.end(); ++itStream, i++) {
@@ -518,7 +614,7 @@ bool CCommandLine::ProcessYoutubeDLURL(CString url, bool append, bool replace)
         if (i == 0) f_title = title;
 
         CString ydl_src = stream.webpage_url.IsEmpty() ? url : stream.webpage_url;
-        if (i == 0) m_sydlLastProcessURL = ydl_src;
+        if (i == 0) historyURL = ydl_src;
 
         int targetlen = title.GetLength() > 100 ? 50 : 150 - title.GetLength();
         CString short_url = ShortenURL(ydl_src, targetlen, true);
@@ -539,7 +635,7 @@ bool CCommandLine::ProcessYoutubeDLURL(CString url, bool append, bool replace)
     if (s.fKeepHistory) {
         auto* mru = &s.MRU;
         RecentFileEntry r;
-        mru->LoadMediaHistoryEntryFN(m_sydlLastProcessURL, r);
+        mru->LoadMediaHistoryEntryFN(historyURL, r);
         if (streams.size() > 1) {
             auto h = streams.front();
             if (!h.series.IsEmpty()) {

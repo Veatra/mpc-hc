@@ -73,142 +73,213 @@ CYoutubeDLInstance::~CYoutubeDLInstance()
     delete pJSON;
 }
 
-bool CYoutubeDLInstance::Run(CString url)
+namespace
 {
-    const size_t bufsize = 2000;  //2KB initial buffer size
+    CString HttpHost(const CString& url)
+    {
+        const int schemeLength = url.Left(8).CompareNoCase(L"https://") == 0 ? 8
+                               : url.Left(7).CompareNoCase(L"http://") == 0 ? 7 : 0;
+        if (!schemeLength) {
+            return {};
+        }
+        CString host = url.Mid(schemeLength).SpanExcluding(L"/?#");
+        if (host.Find(L'@') >= 0) {
+            return {};
+        }
+        return host.SpanExcluding(L":").MakeLower();
+    }
+}
 
-    /////////////////////////////
-    // Set up youtube-dl process
-    /////////////////////////////
+bool CYoutubeDLInstance::IsYouTubeURL(const CString& url)
+{
+    const CString host = HttpHost(url);
+    return host == L"youtu.be" || host == L"youtube.com" || host.Right(12) == L".youtube.com";
+}
 
-    PROCESS_INFORMATION proc_info;
-    STARTUPINFO startup_info;
-    SECURITY_ATTRIBUTES sec_attrib;
-    auto& s = AfxGetAppSettings();
-
-    YDL_LOG(L"%s", url);
-
-    // a quote is not a valid URL character
-    if (url.Find(_T('"')) >= 0) {
-        YDL_LOG(L"Rejected URL containing a quote");
+bool CYoutubeDLInstance::IsYouTubeStreamExpiring(const CString& url, time_t now)
+{
+    const CString host = HttpHost(url);
+    if (host != L"googlevideo.com" && host.Right(16) != L".googlevideo.com") {
+        return false;
+    }
+    const int query = url.Find(L'?');
+    const int fragment = url.Find(L'#');
+    if (query < 0 || (fragment >= 0 && fragment < query)) {
         return false;
     }
 
-    bool ytdlp = true;
-    CString args = _T("\"") + GetYDLExePath(&ytdlp) + _T("\" -J --no-warnings");
-    if (!s.sYDLSubsPreference.IsEmpty()) {
+    // YouTube uses Unix seconds in the stream query. Ignore missing or malformed values.
+    const CString params = url.Mid(query + 1, (fragment < 0 ? url.GetLength() : fragment) - query - 1);
+    int position = 0;
+    while (position >= 0) {
+        const CString param = params.Tokenize(L"&", position);
+        if (param.Left(7) == L"expire=") {
+            const CString value = param.Mid(7);
+            // Eleven decimal digits fit in int64_t and cover every plausible stream expiration.
+            if (value.IsEmpty() || value.GetLength() > 11 || value.SpanIncluding(L"0123456789") != value) {
+                return false;
+            }
+            constexpr int refreshWindowSeconds = 60;
+            return _wtoi64(value) <= static_cast<LONGLONG>(now) + refreshWindowSeconds;
+        }
+    }
+    return false;
+}
+
+CYoutubeDLInstance::RunOptions CYoutubeDLInstance::GetRunOptions()
+{
+    const auto& s = AfxGetAppSettings();
+    RunOptions options;
+    options.executable = GetYDLExePath(&options.isYtDlp);
+    options.customExecutable = !s.sYDLExePath.IsEmpty();
+    options.subtitles = !s.sYDLSubsPreference.IsEmpty();
+    options.automaticCaptions = s.bUseAutomaticCaptions;
+    return options;
+}
+
+bool CYoutubeDLInstance::Run(CString url)
+{
+    YDL_LOG(L"%s", url);
+    CString error;
+    if (Run(url, GetRunOptions(), error)) {
+        return true;
+    }
+    if (!error.IsEmpty()) {
+        AfxMessageBox(error, MB_ICONERROR, 0);
+    }
+    return false;
+}
+
+bool CYoutubeDLInstance::Run(const CString& url, const RunOptions& options, CString& error)
+{
+    constexpr DWORD bufsize = 2000; // 2 KB initial buffer size
+
+    // A quote is not a valid URL character.
+    if (url.Find(_T('"')) >= 0) {
+        return false;
+    }
+
+    CString args = _T("\"") + options.executable + _T("\" -J --no-warnings");
+    if (options.subtitles) {
         args.Append(_T(" --all-subs --write-sub"));
-        if (s.bUseAutomaticCaptions) args.Append(_T(" --write-auto-sub"));
+        if (options.automaticCaptions) args.Append(_T(" --write-auto-sub"));
     }
     if (url.Find(_T("list=")) > 0) {
         args.Append(_T(" --ignore-errors --no-playlist"));
     }
-    if (ytdlp) {
+    if (options.isYtDlp) {
         WCHAR lpszTempPath[MAX_PATH] = { 0 };
         if (GetTempPathW(MAX_PATH, lpszTempPath)) {
             args.Append(_T(" -P ") + PathUtils::QuoteArg(CString(_T("temp:")) + lpszTempPath));
         }
     }
-    // the URL goes last, after "--", so no part of it can be read as an option
+    // The URL goes last, after "--", so no part of it can be read as an option.
     args.Append(_T(" -- ") + PathUtils::QuoteArg(url));
 
-    ZeroMemory(&proc_info, sizeof(PROCESS_INFORMATION));
-    ZeroMemory(&startup_info, sizeof(STARTUPINFO));
-
-    //child process must inherit the handles
-    sec_attrib.nLength = sizeof(SECURITY_ATTRIBUTES);
-    sec_attrib.lpSecurityDescriptor = NULL;
-    sec_attrib.bInheritHandle = true;
-
-    if (!CreatePipe(&hStdout_r, &hStdout_w, &sec_attrib, bufsize)) {
+    buf_out = static_cast<char*>(std::malloc(bufsize + 1));
+    buf_err = static_cast<char*>(std::malloc(bufsize + 1));
+    if (!buf_out || !buf_err) {
         return false;
     }
-    if (!CreatePipe(&hStderr_r, &hStderr_w, &sec_attrib, bufsize)) {
-        return false;
-    }
-
-    startup_info.cb = sizeof(STARTUPINFO);
-    startup_info.hStdOutput = hStdout_w;
-    startup_info.hStdError = hStderr_w;
-    startup_info.wShowWindow = SW_HIDE;
-    startup_info.dwFlags |= STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-
-    if (!CreateProcess(NULL, args.GetBuffer(), NULL, NULL, true, 0,
-                       NULL, NULL, &startup_info, &proc_info)) {
-        DWORD err = GetLastError();
-        CString errmsg;
-        errmsg.Format(_T("Failed to create process for yt-dlp/youtube-dl, error %lu"), err);
-        YDL_LOG(errmsg);
-        if (!s.sYDLExePath.IsEmpty()) {
-            AfxMessageBox(errmsg + L"\n\nYour YDLExepath value in advanced settings might be incorrect.", MB_ICONERROR, 0);
-        } else if (url.Find(L"youtube.com") > 0) {
-            AfxMessageBox(errmsg + L"\n\nTo watch Youtube videos with MPC-HC you need to put \"yt-dlp.exe\" in the MPC-HC installation folder.\n\nhttps://github.com/yt-dlp/yt-dlp/releases", MB_ICONERROR, 0);
-        }
-        return false;
-    }
-
-    //we must close the parent process's write handles before calling ReadFile,
-    // otherwise it will block forever.
-    CloseHandle(hStdout_w);
-    CloseHandle(hStderr_w);
-
-
-    /////////////////////////////////////////////////////
-    // Read in stdout and stderr through the pipe buffer
-    /////////////////////////////////////////////////////
-
-    buf_out = static_cast<char*>(std::malloc(bufsize));
-    buf_err = static_cast<char*>(std::malloc(bufsize));
     capacity_out = bufsize;
     capacity_err = bufsize;
 
-    HANDLE hThreadOut, hThreadErr;
-    idx_out = 0;
-    idx_err = 0;
+    SECURITY_ATTRIBUTES security = { sizeof(security), nullptr, TRUE };
+    HANDLE stdoutRead, stdoutWrite, stderrRead, stderrWrite;
+    if (!CreatePipe(&stdoutRead, &stdoutWrite, &security, bufsize)) {
+        return false;
+    }
+    CHandle outRead(stdoutRead), outWrite(stdoutWrite);
+    if (!CreatePipe(&stderrRead, &stderrWrite, &security, bufsize)) {
+        return false;
+    }
+    CHandle errRead(stderrRead), errWrite(stderrWrite);
+    HANDLE stdinHandle = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (stdinHandle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    CHandle input(stdinHandle);
 
-    hThreadOut = CreateThread(NULL, 0, BuffOutThread, this, NULL, NULL);
-    hThreadErr = CreateThread(NULL, 0, BuffErrThread, this, NULL, NULL);
-
-    WaitForSingleObject(hThreadOut, INFINITE);
-    WaitForSingleObject(hThreadErr, INFINITE);
-
-    if (!buf_out || !buf_err) {
-        throw std::bad_alloc();
+    // Independent extractions may overlap. A child inheriting another child's write pipe
+    // would keep that extraction's readers blocked even after its own process exits.
+    HANDLE inherited[] = { stdinHandle, stdoutWrite, stderrWrite };
+    SIZE_T attributesSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attributesSize);
+    std::vector<BYTE> attributesBuffer(attributesSize);
+    auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributesBuffer.data());
+    if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attributesSize)) {
+        return false;
     }
 
-    //NULL-terminate the data
-    char* tmp;
-    if (idx_out == capacity_out) {
-        tmp = static_cast<char*>(std::realloc(buf_out, capacity_out + 1));
-        if (tmp) {
-            buf_out = tmp;
+    STARTUPINFOEX startup = {};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.hStdInput = stdinHandle;
+    startup.StartupInfo.hStdOutput = stdoutWrite;
+    startup.StartupInfo.hStdError = stderrWrite;
+    startup.StartupInfo.wShowWindow = SW_HIDE;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.lpAttributeList = attributes;
+
+    PROCESS_INFORMATION processInfo = {};
+    BOOL started = FALSE;
+    DWORD startError = ERROR_SUCCESS;
+    if (UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherited, sizeof(inherited), nullptr, nullptr)) {
+        started = CreateProcess(nullptr, args.GetBuffer(), nullptr, nullptr, TRUE,
+                                EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                &startup.StartupInfo, &processInfo);
+        startError = GetLastError();
+        args.ReleaseBuffer();
+    }
+    DeleteProcThreadAttributeList(attributes);
+
+    if (!started) {
+        if (startError != ERROR_SUCCESS) {
+            CString message;
+            message.Format(L"Failed to create process for yt-dlp/youtube-dl, error %lu", startError);
+            if (options.customExecutable) {
+                error = message + L"\n\nYour YDLExepath value in advanced settings might be incorrect.";
+            } else if (IsYouTubeURL(url)) {
+                error = message + L"\n\nTo watch Youtube videos with MPC-HC you need to put \"yt-dlp.exe\" in the MPC-HC installation folder.\n\nhttps://github.com/yt-dlp/yt-dlp/releases";
+            }
         }
+        return false;
+    }
+
+    CHandle process(processInfo.hProcess), primaryThread(processInfo.hThread);
+    outWrite.Close();
+    errWrite.Close();
+    hStdout_r = stdoutRead;
+    hStderr_r = stderrRead;
+
+    CHandle outThread(CreateThread(nullptr, 0, BuffOutThread, this, 0, nullptr));
+    CHandle errThread(CreateThread(nullptr, 0, BuffErrThread, this, 0, nullptr));
+    if (!outThread || !errThread) {
+        TerminateProcess(process, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    DWORD outResult = ERROR_READ_FAULT, errResult = ERROR_READ_FAULT;
+    if (outThread) {
+        WaitForSingleObject(outThread, INFINITE);
+        GetExitCodeThread(outThread, &outResult);
+    }
+    if (errThread) {
+        WaitForSingleObject(errThread, INFINITE);
+        GetExitCodeThread(errThread, &errResult);
+    }
+    if (!buf_out || !buf_err || outResult || errResult) {
+        return false;
     }
     buf_out[idx_out] = '\0';
-
-    if (idx_err == capacity_err) {
-        tmp = static_cast<char*>(std::realloc(buf_err, capacity_err + 1));
-        if (tmp) {
-            buf_err = tmp;
-        }
-    }
     buf_err[idx_err] = '\0';
 
-    DWORD exitcode;
-    GetExitCodeProcess(proc_info.hProcess, &exitcode);
-
-    CloseHandle(proc_info.hProcess);
-    CloseHandle(proc_info.hThread);
-    CloseHandle(hThreadOut);
-    CloseHandle(hThreadErr);
-    CloseHandle(hStdout_r);
-    CloseHandle(hStderr_r);
-
-    // parse output
-    if (exitcode == 0 || exitcode == 1) {
-        if (loadJSON()) {
-            return true;
-        }
+    WaitForSingleObject(process, INFINITE);
+    DWORD exitcode = 0;
+    if (!GetExitCodeProcess(process, &exitcode)) {
+        return false;
+    }
+    if ((exitcode == 0 || exitcode == 1) && loadJSON()) {
+        return true;
     }
 
     if (exitcode) {
@@ -233,7 +304,7 @@ bool CYoutubeDLInstance::Run(CString url)
             }
             err = _T("yt-dlp/youtube-dl error message:\n\n") + err;
         }
-        AfxMessageBox(err, MB_ICONERROR, 0);
+        error = err;
     }
     return false;
 }
@@ -247,13 +318,16 @@ DWORD WINAPI CYoutubeDLInstance::BuffOutThread(void* ydl_inst)
         ydl->idx_out += read;
         if (ydl->idx_out == ydl->capacity_out) {
             ydl->capacity_out *= 2;
-            char* tmp = static_cast<char*>(std::realloc(ydl->buf_out, ydl->capacity_out));
+            char* tmp = static_cast<char*>(std::realloc(ydl->buf_out, static_cast<size_t>(ydl->capacity_out) + 1));
             if (tmp) {
                 ydl->buf_out = tmp;
             } else {
                 std::free(ydl->buf_out);
                 ydl->buf_out = nullptr;
-                return 0;
+                char discard[4096];
+                while (ReadFile(ydl->hStdout_r, discard, sizeof(discard), &read, nullptr) && read) {
+                }
+                return ERROR_NOT_ENOUGH_MEMORY;
             }
         }
     }
@@ -270,13 +344,16 @@ DWORD WINAPI CYoutubeDLInstance::BuffErrThread(void* ydl_inst)
         ydl->idx_err += read;
         if (ydl->idx_err == ydl->capacity_err) {
             ydl->capacity_err *= 2;
-            char* tmp = static_cast<char*>(std::realloc(ydl->buf_err, ydl->capacity_err));
+            char* tmp = static_cast<char*>(std::realloc(ydl->buf_err, static_cast<size_t>(ydl->capacity_err) + 1));
             if (tmp) {
                 ydl->buf_err = tmp;
             } else {
                 std::free(ydl->buf_err);
                 ydl->buf_err = nullptr;
-                return 0;
+                char discard[4096];
+                while (ReadFile(ydl->hStderr_r, discard, sizeof(discard), &read, nullptr) && read) {
+                }
+                return ERROR_NOT_ENOUGH_MEMORY;
             }
         }
     }

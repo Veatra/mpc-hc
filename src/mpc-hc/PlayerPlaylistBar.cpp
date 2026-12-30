@@ -497,6 +497,13 @@ void CPlayerPlaylistBar::ParsePlayList(std::list<CString>& fns, std::list<CStrin
         }
     }
 
+    // yt-dlp already identified the playable YouTube streams. Probing those URLs here
+    // would repeat network work on the UI thread after a background playlist drop.
+    if (CYoutubeDLInstance::IsYouTubeURL(ydl_src) && PathUtils::IsURL(fns.front())) {
+        AddItem(fns, subs, label, ydl_src, ydl_ua, cue, ydl_subs);
+        return;
+    }
+
     std::list<CString> redir;
     CString ct = GetContentType(fns.front(), &redir);
     if (!redir.empty()) {
@@ -1114,11 +1121,17 @@ bool CPlayerPlaylistBar::SaveMPCPlayList(CString fn, CTextFile::enc e)
         }
 
         if (pli.m_type == CPlaylistItem::file) {
-            for (CString fn2 : pli.m_fns) {
-                if (bRemovePath && (pl_path_str == fn2.Left(pl_path_len))) {
-                    fn2 = fn2.Mid(pl_path_len);
+            const bool saveYouTubeSource = pli.m_bYoutubeDL && CYoutubeDLInstance::IsYouTubeURL(pli.m_ydlSourceURL);
+            if (saveYouTubeSource) {
+                // Older readers still expect a filename. Source and filename match to request a fresh extraction.
+                f.WriteString(idx + _T(",filename,") + pli.m_ydlSourceURL + _T("\n"));
+            } else {
+                for (CString fn2 : pli.m_fns) {
+                    if (bRemovePath && (pl_path_str == fn2.Left(pl_path_len))) {
+                        fn2 = fn2.Mid(pl_path_len);
+                    }
+                    f.WriteString(idx + _T(",filename,") + fn2 + _T("\n"));
                 }
-                f.WriteString(idx + _T(",filename,") + fn2 + _T("\n"));
             }
 
             for (CString fn2 : pli.m_subs) {
@@ -1148,7 +1161,7 @@ bool CPlayerPlaylistBar::SaveMPCPlayList(CString fn, CTextFile::enc e)
                 }
                 f.WriteString(idx + _T(",cover,") + cover + _T("\n"));
             }
-            if (pli.m_ydl_subs.size() > 0) {
+            if (!saveYouTubeSource && !pli.m_ydl_subs.empty()) {
                 for (const CYoutubeDLInstance::YDLSubInfo& subinfo : pli.m_ydl_subs) {
                     if (!subinfo.data.IsEmpty()) continue;
                     CString t;
@@ -1204,6 +1217,7 @@ bool CPlayerPlaylistBar::Empty()
 {
     CAutoLock pledit(&m_plEditLock);
 
+    m_pMainFrame->m_cmdline.DiscardYouTubeDrops();
     bool bWasPlaying = m_pl.RemoveAll();
     m_list.SetItemCountEx(0);
     m_posToIndex.clear();
@@ -1768,6 +1782,7 @@ OpenMediaData* CPlayerPlaylistBar::GetCurOMD(REFERENCE_TIME rtStart, ABRepeat ab
             p->abRepeat = abRepeat;
             p->useragent = pli->m_useragent;
             p->referrer = pli->m_ydlSourceURL;
+            p->playlistItemId = pli->m_id;
             omd = p;
         }
     }
@@ -2414,6 +2429,9 @@ void CPlayerPlaylistBar::OnDropFiles(std::list<CString>& slFiles, DROPEFFECT)
     SetForegroundWindow();
     m_list.SetFocus();
 
+    if (m_pMainFrame->m_cmdline.QueueYouTubeDrop(slFiles)) {
+        return;
+    }
     if ((slFiles.size() == 1) && m_pMainFrame->m_cmdline.CanSendToYoutubeDL(slFiles.front())) {
         if (m_pMainFrame->m_cmdline.ProcessYoutubeDLURL(slFiles.front(), true)) {
             return;
@@ -2978,7 +2996,7 @@ void CPlayerPlaylistBar::OnContextMenu(CWnd* /*pWnd*/, CPoint point)
                     continue;
                 }
 
-                CString fn = pli.m_fns.front();
+                CString fn = pli.m_bYoutubeDL && !pli.m_ydlSourceURL.IsEmpty() ? pli.m_ydlSourceURL : pli.m_fns.front();
 
                 /*
                 if (idx != 4 && PlaylistCanStripPath(path))

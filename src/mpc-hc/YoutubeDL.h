@@ -91,15 +91,30 @@ public:
         CString uploader_url;
     };
 
+    struct RunOptions {
+        CString executable;
+        bool isYtDlp = true;
+        bool customExecutable = false;
+        bool subtitles = false;
+        bool automaticCaptions = false;
+    };
+
+    // Snapshot application settings on the UI thread before starting a worker.
+    static RunOptions GetRunOptions();
+    static bool IsYouTubeURL(const CString& url);
+    static bool IsYouTubeStreamExpiring(const CString& url, time_t now);
+
     bool Run(CString url);
+    // Runs without touching application settings or showing UI. On failure, error may be empty.
+    bool Run(const CString& url, const RunOptions& options, CString& error);
     bool GetHttpStreams(std::list<YDLStreamURL>& streams, YDLPlaylistInfo& info, CString& useragent);
     static bool isPrefer(std::list<CString>& list, CString& lang);
 
 private:
     CUtf16JSON* pJSON;
     bool bIsPlaylist;
-    HANDLE hStdout_r, hStdout_w;
-    HANDLE hStderr_r, hStderr_w;
+    HANDLE hStdout_r;
+    HANDLE hStderr_r;
     char* buf_out;
     char* buf_err;
     DWORD idx_out;

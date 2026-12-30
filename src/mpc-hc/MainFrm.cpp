@@ -4732,8 +4732,11 @@ LRESULT CMainFrame::OnOpenMediaFailed(WPARAM wParam, LPARAM lParam)
 
     if (wParam == PM_FILE && m_OpenMediaFailedCount < 5) {
         CPlaylistItem pli = CPlaylistItem(true);
-        if (m_wndPlaylistBar.GetCur(pli) && pli.m_bYoutubeDL && m_cmdline.m_sydlLastProcessURL != pli.m_ydlSourceURL) {
-            OpenCurPlaylistItem(0, true);  // Try to reprocess if failed first time.
+        const auto* failedFile = dynamic_cast<const OpenFileData*>(m_lastOMD.get());
+        if (failedFile && !failedFile->streamRefreshAttempted && s.bUseYDL
+                && m_wndPlaylistBar.GetCur(pli) && pli.m_id == failedFile->playlistItemId
+                && pli.m_bYoutubeDL && !pli.m_ydlSourceURL.IsEmpty()) {
+            OpenCurPlaylistItem(failedFile->rtStart, true, failedFile->abRepeat);
             return 0;
         }
         if (m_wndPlaylistBar.GetCount() == 1) {
@@ -5474,6 +5477,9 @@ void CMainFrame::OnDropFiles(std::list<CStringW>& slFiles, DROPEFFECT dropEffect
     PathUtils::ParseDirs(slFiles);
 
     bool bAppend = !!(dropEffect & DROPEFFECT_APPEND);
+    if (bAppend && m_cmdline.QueueYouTubeDrop(slFiles)) {
+        return;
+    }
 
     // Check for subtitle files
     SubtitleInput subInputSelected;
@@ -14352,20 +14358,33 @@ void CMainFrame::OpenCurPlaylistItem(REFERENCE_TIME rtStart, bool reopen /* = fa
         }
     }
 
-    if (pli.m_bYoutubeDL && (reopen || pli.m_fns.front() == pli.m_ydlSourceURL && m_cmdline.m_sydlLastProcessURL != pli.m_ydlSourceURL)) {
-        if (DeferIfNested(DeferredActionType::Open, [this, rtStart, reopen, abRepeat] { OpenCurPlaylistItem(rtStart, reopen, abRepeat); })) {
-            return;
-        }
-        if (!CloseMediaBeforeOpen()) {
-            return;
-        }
-        if (m_cmdline.ProcessYoutubeDLURL(pli.m_ydlSourceURL, false, true)) {
-            OpenCurPlaylistItem(rtStart, false, abRepeat);
-            return;
+    bool streamRefreshAttempted = false;
+    if (pli.m_bYoutubeDL && !pli.m_ydlSourceURL.IsEmpty() && AfxGetAppSettings().bUseYDL) {
+        const time_t now = time(nullptr);
+        const bool sourceOnly = pli.m_fns.front() == pli.m_ydlSourceURL;
+        const bool expiring = std::any_of(pli.m_fns.begin(), pli.m_fns.end(), [now](const CString& url) {
+            return CYoutubeDLInstance::IsYouTubeStreamExpiring(url, now);
+        });
+        if (reopen || sourceOnly || expiring) {
+            if (DeferIfNested(DeferredActionType::Open, [this, rtStart, reopen, abRepeat] { OpenCurPlaylistItem(rtStart, reopen, abRepeat); })) {
+                return;
+            }
+            if (!CloseMediaBeforeOpen() || m_OnClose_queued) {
+                return;
+            }
+            CPlaylistItem current(true);
+            if (!m_wndPlaylistBar.GetCur(current) || current.m_id != pli.m_id) {
+                return;
+            }
+            streamRefreshAttempted = true;
+            m_cmdline.ProcessYoutubeDLURL(pli.m_ydlSourceURL, false, true);
         }
     }
 
     std::unique_ptr<OpenMediaData> p(m_wndPlaylistBar.GetCurOMD(rtStart, abRepeat));
+    if (auto* file = dynamic_cast<OpenFileData*>(p.get())) {
+        file->streamRefreshAttempted = streamRefreshAttempted;
+    }
     if (p) {
         OpenMedia(std::move(p));
     }
