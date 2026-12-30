@@ -64,7 +64,17 @@ jobs:
           $mingw64 = Join-Path $env:MPC_MSYS2_ROOT 'mingw64'
           $mingw32 = Join-Path $env:MPC_MSYS2_ROOT 'mingw32'
           New-Item -ItemType Directory -Force $mingw32 | Out-Null
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'nasm-2.16.03/nasm.exe') "$mingw64/bin/nasm.exe"
+          $nasm = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03/nasm.exe'
+          Copy-Item $nasm "$mingw64/bin/nasm.exe"
+          Copy-Item $nasm (Join-Path $env:WINDIR 'nasm.exe')
+          Join-Path $mingw64 'bin' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          # Recent MSYS2 binutils ship native tool names. FFmpeg's cross-prefix mode uses the aliases.
+          foreach ($program in @('ar', 'as', 'dlltool', 'ld', 'nm', 'objcopy', 'objdump', 'ranlib', 'strip', 'windres')) {
+            $prefixed = "$mingw64/bin/x86_64-w64-mingw32-$program.exe"
+            if (-not (Test-Path $prefixed)) {
+              Copy-Item "$mingw64/bin/$program.exe" $prefixed
+            }
+          }
           & "$mingw64/bin/nasm.exe" -v
           if ($LASTEXITCODE -ne 0) { throw 'NASM failed to start' }
           & "$mingw64/bin/x86_64-w64-mingw32-gcc.exe" --version
@@ -91,11 +101,19 @@ jobs:
             'SET "MSYSTEM=MINGW64"'
             'SET "MSYS2_PATH_TYPE=inherit"'
             ('SET "MPCHC_PYTHON={0}"' -f $pythonDir)
+            'SET "PKG_CONFIG_PATH="'
           ) | Set-Content build.user.bat -Encoding ascii
 
       - name: Compile MPC-HC, LAV Filters and resources
         shell: cmd
         run: call build.bat x64 MPCHC Release Silent Nocolors
+
+      - name: Report FFmpeg configuration errors
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = 'src/thirdparty/LAVFilters/src/bin_x64/thirdparty/ffmpeg/ffbuild/config.log'
+          if (Test-Path $log) { Get-Content $log -Tail 100 }
 
       - name: Package and verify the portable build
         id: package
