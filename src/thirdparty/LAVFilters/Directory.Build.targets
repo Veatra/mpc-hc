@@ -8,4 +8,16 @@
       <Message>Generating LAV version_rev.h</Message>
     </PreBuildEvent>
   </ItemDefinitionGroup>
+
+  <!-- libbluray's post-build copy needs xcopy on PATH, which the C++ toolset can replace. -->
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)'=='libbluray'">
+    <PostBuildEvent>
+      <Command></Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <Target Name="CopyLibblurayOutputs" AfterTargets="Link" Condition="'$(MSBuildProjectName)'=='libbluray'">
+    <Copy Condition="'$(Configuration)'=='Release'" SourceFiles="$(TargetPath)" DestinationFolder="$(OutDir)..\" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(Configuration)'=='Release'" SourceFiles="$(TargetDir)$(TargetName).lib" DestinationFolder="$(OutDir)..\lib\" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(Configuration)'=='Debug'" SourceFiles="$(OutDir)$(TargetName).lib" DestinationFolder="$(OutDir)lib\" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
