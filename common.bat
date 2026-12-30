@@ -46,7 +46,7 @@ IF NOT EXIST "%MPCHC_MSYS%" (
   EXIT /B 1
 )
 
-SET "PATH=%MPCHC_MSYS%\usr\bin;%MPCHC_MSYS%\bin;%MPCHC_MINGW32%\bin;%PATH%"
+SET "PATH=%MPCHC_MSYS%\usr\bin;%MPCHC_MSYS%\bin;%MPCHC_MINGW32%\bin;%MPCHC_MINGW64%\bin;%PATH%"
 EXIT /B
 
 :SubDoesExist

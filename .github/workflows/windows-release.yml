@@ -34,7 +34,22 @@ jobs:
         with:
           python-version: '3.12'
 
+      # Use the same FFmpeg build as upstream releases. It generates its source lists
+      # from the checked-out FFmpeg submodule.
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            diffutils
+            make
+            pkgconf
+            mingw-w64-x86_64-gcc
+
       - name: Set up build dependencies
+        env:
+          MPC_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         shell: pwsh
         run: |
           python -m pip install polib==1.2.0
@@ -46,10 +61,14 @@ jobs:
             throw 'NASM archive checksum did not match'
           }
           Expand-Archive $archive $env:RUNNER_TEMP
-          # dav1d searches for NASM by name, while FFmpeg uses an explicit path through MSBuild.
-          $nasm = Join-Path $env:WINDIR 'nasm.exe'
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'nasm-2.16.03/nasm.exe') $nasm
-          "MPCHC_NASM_EXE=$nasm" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $mingw64 = Join-Path $env:MPC_MSYS2_ROOT 'mingw64'
+          $mingw32 = Join-Path $env:MPC_MSYS2_ROOT 'mingw32'
+          New-Item -ItemType Directory -Force $mingw32 | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'nasm-2.16.03/nasm.exe') "$mingw64/bin/nasm.exe"
+          & "$mingw64/bin/nasm.exe" -v
+          if ($LASTEXITCODE -ne 0) { throw 'NASM failed to start' }
+          & "$mingw64/bin/x86_64-w64-mingw32-gcc.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'The MinGW-w64 compiler failed to start' }
           Join-Path $env:ProgramFiles '7-Zip' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
           $pythonDir = Split-Path (Get-Command python.exe).Source
@@ -65,7 +84,12 @@ jobs:
             '@ECHO OFF'
             ('SET "MPCHC_VS_PATH={0}"' -f $vsPath)
             ('SET "MPCHC_WINSDK_VER={0}"' -f $sdkVersion)
-            'SET "MPCHC_LAV_TOOLCHAIN=MSVC"'
+            ('SET "MPCHC_MSYS={0}"' -f $env:MPC_MSYS2_ROOT)
+            ('SET "MPCHC_MINGW32={0}"' -f $mingw32)
+            ('SET "MPCHC_MINGW64={0}"' -f $mingw64)
+            'SET "MPCHC_LAV_TOOLCHAIN=GCC"'
+            'SET "MSYSTEM=MINGW64"'
+            'SET "MSYS2_PATH_TYPE=inherit"'
             ('SET "MPCHC_PYTHON={0}"' -f $pythonDir)
           ) | Set-Content build.user.bat -Encoding ascii
 
