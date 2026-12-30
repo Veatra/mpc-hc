@@ -39,13 +39,14 @@ jobs:
       - uses: msys2/setup-msys2@v2
         id: msys2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             diffutils
             make
             pkgconf
-            mingw-w64-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libatomic
 
       - name: Set up build dependencies
         env:
@@ -61,7 +62,7 @@ jobs:
             throw 'NASM archive checksum did not match'
           }
           Expand-Archive $archive $env:RUNNER_TEMP
-          $mingw64 = Join-Path $env:MPC_MSYS2_ROOT 'mingw64'
+          $mingw64 = Join-Path $env:MPC_MSYS2_ROOT 'ucrt64'
           $mingw32 = Join-Path $env:MPC_MSYS2_ROOT 'mingw32'
           New-Item -ItemType Directory -Force $mingw32 | Out-Null
           $nasm = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03/nasm.exe'
@@ -98,7 +99,7 @@ jobs:
             ('SET "MPCHC_MINGW32={0}"' -f $mingw32)
             ('SET "MPCHC_MINGW64={0}"' -f $mingw64)
             'SET "MPCHC_LAV_TOOLCHAIN=GCC"'
-            'SET "MSYSTEM=MINGW64"'
+            'SET "MSYSTEM=UCRT64"'
             'SET "MSYS2_PATH_TYPE=inherit"'
             ('SET "MPCHC_PYTHON={0}"' -f $pythonDir)
             'SET "PKG_CONFIG_PATH="'
@@ -117,11 +118,19 @@ jobs:
 
       - name: Package and verify the portable build
         id: package
+        env:
+          MPC_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         shell: pwsh
         run: |
           $bin = 'bin/mpc-hc_x64'
           foreach ($file in @('mpc-hc64.exe', 'mpciconlib.dll', 'LAVFilters64/LAVSplitter.ax', 'LAVFilters64/LAVVideo.ax', 'LAVFilters64/LAVAudio.ax')) {
             if (-not (Test-Path "$bin/$file" -PathType Leaf)) { throw "Build output is missing $file" }
+          }
+
+          foreach ($library in @('avcodec', 'avfilter', 'avformat', 'avutil', 'swresample', 'swscale')) {
+            if (-not (Get-ChildItem "$bin/LAVFilters64/$library-lav-*.dll" -File)) {
+              throw "Build output is missing the FFmpeg $library DLL"
+            }
           }
 
           $version = (Get-Item "$bin/mpc-hc64.exe").VersionInfo.FileVersionRaw.ToString()
@@ -134,6 +143,29 @@ jobs:
           Get-ChildItem "$bin/LAVFilters64" -File | Where-Object {
             $_.Extension -in @('.dll', '.ax', '.manifest')
           } | Copy-Item -Destination $filters
+          # Include MinGW runtime DLLs imported by the codecs, including transitive imports.
+          $toolchain = Join-Path $env:MPC_MSYS2_ROOT 'ucrt64'
+          $toInspect = [System.Collections.Generic.Queue[System.IO.FileInfo]]::new()
+          Get-ChildItem $filters -File | Where-Object { $_.Extension -in @('.dll', '.ax') } |
+            ForEach-Object { $toInspect.Enqueue($_) }
+          while ($toInspect.Count -gt 0) {
+            $binary = $toInspect.Dequeue()
+            $imports = & "$toolchain/bin/objdump.exe" -p $binary.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Could not read DLL imports from $($binary.Name)" }
+            foreach ($entry in ($imports | Select-String 'DLL Name:\s+(\S+)')) {
+              $dependency = $entry.Matches[0].Groups[1].Value
+              $source = Join-Path "$toolchain/bin" $dependency
+              $destination = Join-Path $filters $dependency
+              if ((Test-Path $source -PathType Leaf) -and -not (Test-Path $destination)) {
+                Copy-Item $source $destination
+                $toInspect.Enqueue((Get-Item $destination))
+              }
+            }
+          }
+          if (Test-Path "$filters/libatomic-1.dll") {
+            Copy-Item "$toolchain/share/licenses/libatomic" "$filters/libatomic-license" -Recurse
+          }
+
           Copy-Item 'src/mpc-hc/res/shaders/dx9' "$package/Shaders" -Recurse
           Copy-Item 'src/mpc-hc/res/shaders/dx11' "$package/Shaders11" -Recurse
 
