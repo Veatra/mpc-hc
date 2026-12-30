@@ -4718,27 +4718,34 @@ LRESULT CMainFrame::OnOpenMediaFailed(WPARAM wParam, LPARAM lParam)
         m_lastOMD->title = L"";
     }
 
-    bool bOpenNextInPlaylist = false;
-    bool bAfterPlaybackEvent = false;
-
     m_bOpenMediaActive = false;
-    m_OpenMediaFailedCount++;
-
     m_reloadFilename.Empty();
     m_rtReloadPos = -1;
     reloadABRepeat = ABRepeat();
     m_iReloadAudioIdx = -1;
     m_iReloadSubIdx = -1;
 
-    if (wParam == PM_FILE && m_OpenMediaFailedCount < 5) {
-        CPlaylistItem pli = CPlaylistItem(true);
-        const auto* failedFile = dynamic_cast<const OpenFileData*>(m_lastOMD.get());
-        if (failedFile && !failedFile->streamRefreshAttempted && s.bUseYDL
-                && m_wndPlaylistBar.GetCur(pli) && pli.m_id == failedFile->playlistItemId
-                && pli.m_bYoutubeDL && !pli.m_ydlSourceURL.IsEmpty()) {
-            OpenCurPlaylistItem(failedFile->rtStart, true, failedFile->abRepeat);
-            return 0;
-        }
+    const auto* failedFile = dynamic_cast<const OpenFileData*>(m_lastOMD.get());
+    CPlaylistItem pli(true);
+    if (wParam == PM_FILE && failedFile && !failedFile->streamRefreshAttempted && s.bUseYDL
+            && m_wndPlaylistBar.GetCur(pli) && pli.m_id == failedFile->playlistItemId
+            && pli.m_bYoutubeDL && !pli.m_ydlSourceURL.IsEmpty()) {
+        OpenCurPlaylistItem(failedFile->rtStart, true, failedFile->abRepeat);
+        return 0;
+    }
+
+    HandlePlaylistOpenFailure(wParam == PM_FILE);
+    return 0;
+}
+
+void CMainFrame::HandlePlaylistOpenFailure(bool isFile)
+{
+    const auto& s = AfxGetAppSettings();
+    bool bOpenNextInPlaylist = false;
+    bool bAfterPlaybackEvent = false;
+    m_OpenMediaFailedCount++;
+
+    if (isFile && m_OpenMediaFailedCount < 5) {
         if (m_wndPlaylistBar.GetCount() == 1) {
             if (m_nLastSkipDirection == ID_NAVIGATE_SKIPBACK) {
                 bOpenNextInPlaylist = SearchInDir(false, s.bLoopFolderOnPlayNextFile);
@@ -4798,8 +4805,6 @@ LRESULT CMainFrame::OnOpenMediaFailed(WPARAM wParam, LPARAM lParam)
         // preset hides it) so the error message is visible, until the next media load.
         ShowStatusBarForMessage();
     }
-
-    return 0;
 }
 
 void CMainFrame::OnFilePostClosemedia(bool bNextIsQueued/* = false*/)
@@ -14377,7 +14382,19 @@ void CMainFrame::OpenCurPlaylistItem(REFERENCE_TIME rtStart, bool reopen /* = fa
                 return;
             }
             streamRefreshAttempted = true;
-            m_cmdline.ProcessYoutubeDLURL(pli.m_ydlSourceURL, false, true);
+            if (!m_cmdline.ProcessYoutubeDLURL(pli.m_ydlSourceURL, false, true)
+                    && (sourceOnly || reopen) && CYoutubeDLInstance::IsYouTubeURL(pli.m_ydlSourceURL)) {
+                const CString error = L"Failed to extract stream URL with yt-dlp/youtube-dl";
+                if (AfxGetAppSettings().nCLSwitches & CLSW_THUMBNAILS) {
+                    AfxGetAppSettings().nCLSwitches &= ~CLSW_THUMBNAILS;
+                    AfxGetMyApp()->ReportCmdLineError(error);
+                    PostMessage(WM_CLOSE);
+                    return;
+                }
+                SetClosingError(error);
+                HandlePlaylistOpenFailure(true);
+                return;
+            }
         }
     }
 

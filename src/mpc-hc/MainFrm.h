@@ -458,6 +458,7 @@ private:
     // bodies of OpenMedia and CloseMedia; the public wrappers record the request
     // while a holder is on the stack, these always run
     void OpenMediaInternal(std::unique_ptr<OpenMediaData> pOMD);
+    void HandlePlaylistOpenFailure(bool isFile);
     void CloseMediaInternal(bool bNextIsQueued = false, bool bPendingFileDelete = false);
 
     bool m_bSettingUpMenus;

@@ -342,7 +342,6 @@ void CPlayerPlaylistBar::ReplaceCurrentItem(std::list<CString>& fns, std::list<C
         AddItem(fns, subs, label, ydl_src, ydl_ua, cue);
     } else {
         pli->m_fns = fns;
-        pli->m_subs.clear();
         if (subs) {
             pli->m_subs = *subs;
         }

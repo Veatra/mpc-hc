@@ -102,28 +102,37 @@ bool CYoutubeDLInstance::IsYouTubeStreamExpiring(const CString& url, time_t now)
     if (host != L"googlevideo.com" && host.Right(16) != L".googlevideo.com") {
         return false;
     }
-    const int query = url.Find(L'?');
     const int fragment = url.Find(L'#');
-    if (query < 0 || (fragment >= 0 && fragment < query)) {
-        return false;
-    }
-
-    // YouTube uses Unix seconds in the stream query. Ignore missing or malformed values.
-    const CString params = url.Mid(query + 1, (fragment < 0 ? url.GetLength() : fragment) - query - 1);
-    int position = 0;
-    while (position >= 0) {
-        const CString param = params.Tokenize(L"&", position);
-        if (param.Left(7) == L"expire=") {
-            const CString value = param.Mid(7);
-            // Eleven decimal digits fit in int64_t and cover every plausible stream expiration.
-            if (value.IsEmpty() || value.GetLength() > 11 || value.SpanIncluding(L"0123456789") != value) {
-                return false;
+    const CString request = fragment < 0 ? url : url.Left(fragment);
+    const int query = request.Find(L'?');
+    const CString path = query < 0 ? request : request.Left(query);
+    CString expiration;
+    if (query >= 0) {
+        const CString params = request.Mid(query + 1);
+        int position = 0;
+        while (position >= 0) {
+            const CString param = params.Tokenize(L"&", position);
+            if (param.Left(7) == L"expire=") {
+                expiration = param.Mid(7);
+                break;
             }
-            constexpr int refreshWindowSeconds = 60;
-            return _wtoi64(value) <= static_cast<LONGLONG>(now) + refreshWindowSeconds;
         }
     }
-    return false;
+
+    // YouTube HLS manifests can carry the expiration in a path segment.
+    if (expiration.IsEmpty()) {
+        const int offset = path.Find(L"/expire/");
+        if (offset >= 0) {
+            expiration = path.Mid(offset + 8).SpanExcluding(L"/");
+        }
+    }
+    // Only Unix timestamps in decimal seconds are used for cache expiration.
+    if (expiration.IsEmpty() || expiration.GetLength() > 11
+            || expiration.SpanIncluding(L"0123456789") != expiration) {
+        return false;
+    }
+    constexpr int refreshWindowSeconds = 60;
+    return _wtoi64(expiration) <= static_cast<LONGLONG>(now) + refreshWindowSeconds;
 }
 
 CYoutubeDLInstance::RunOptions CYoutubeDLInstance::GetRunOptions()

@@ -53,9 +53,15 @@ jobs:
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
           if (-not $vsPath) { throw 'Visual Studio with ATL and MFC was not found' }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/Include'
+          $sdkVersion = Get-ChildItem $kits -Directory | Where-Object {
+            $_.Name -match '^10\.0\.\d+\.\d+$' -and (Test-Path "$($_.FullName)/um/Windows.h")
+          } | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
+          if (-not $sdkVersion) { throw 'No Windows 10 SDK was found' }
           @(
             '@ECHO OFF'
             ('SET "MPCHC_VS_PATH={0}"' -f $vsPath)
+            ('SET "MPCHC_WINSDK_VER={0}"' -f $sdkVersion)
             'SET "MPCHC_LAV_TOOLCHAIN=MSVC"'
             ('SET "MPCHC_PYTHON={0}"' -f $pythonDir)
           ) | Set-Content build.user.bat -Encoding ascii
@@ -77,7 +83,12 @@ jobs:
           $name = "MPC-HC.$version.x64"
           $package = New-Item -ItemType Directory "bin/$name"
           Copy-Item "$bin/mpc-hc64.exe", "$bin/mpciconlib.dll", 'COPYING.txt' $package
-          Copy-Item "$bin/Lang", "$bin/LAVFilters64" $package -Recurse -Exclude '*.pdb', '*.lib', '*.exp'
+          $languages = New-Item -ItemType Directory "$package/Lang"
+          $filters = New-Item -ItemType Directory "$package/LAVFilters64"
+          Copy-Item "$bin/Lang/*.dll" $languages
+          Get-ChildItem "$bin/LAVFilters64" -File | Where-Object {
+            $_.Extension -in @('.dll', '.ax', '.manifest')
+          } | Copy-Item -Destination $filters
           Copy-Item 'src/mpc-hc/res/shaders/dx9' "$package/Shaders" -Recurse
           Copy-Item 'src/mpc-hc/res/shaders/dx11' "$package/Shaders11" -Recurse
 
